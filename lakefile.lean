@@ -11,20 +11,21 @@ lean_exe «doc-gen4» {
   supportInterpreter := true
 }
 
+-- Direct dependencies pinned to the official doc-gen4 v4.36.0 lockfile.
 require MD4Lean from git
-  "https://github.com/acmepjz/md4lean" @ "main"
+  "https://github.com/acmepjz/md4lean" @ "31907cc18f48a95384f99cee5582c00fb39e0f67"
 
 require BibtexQuery from git
-  "https://github.com/dupuisf/BibtexQuery" @ "master"
+  "https://github.com/dupuisf/BibtexQuery" @ "d5c536c4c75f197ed5e164120c86aa858767fb1c"
 
 require «UnicodeBasic» from git
-  "https://github.com/fgdorais/lean4-unicode-basic" @ "main"
+  "https://github.com/fgdorais/lean4-unicode-basic" @ "3a0e60a84c672431415e2cf664b6fc143f10e930"
 
 require Cli from git
-  "https://github.com/leanprover/lean4-cli" @ "main"
+  "https://github.com/leanprover/lean4-cli" @ "50810f72af7618bee62fe9800dc26e806c188703"
 
 require leansqlite from git
-  "https://github.com/leanprover/leansqlite" @ "main"
+  "https://github.com/leanprover/leansqlite" @ "fed8102bf2d68d7eb1b1ec6c784cc1e0126584b7"
 
 /--
 Obtains the subdirectory of the Lean package relative to the root of the enclosing git repository.
@@ -230,37 +231,6 @@ target bibPrepass : FilePath := do
       }
     return outputFile
 
-def coreTarget (component : Lean.Name) : FetchM (Job FilePath) := do
-  let exeJob ← «doc-gen4».fetch
-  let bibPrepassJob ← bibPrepass.fetch
-  let buildDir := (← getRootPackage).buildDir
-  -- Building the core targets adds their information to the database file. While it would be
-  -- possible to hash just the relevant content of the database (e.g. using SQLite's SHA3 module)
-  -- and write the result to a file, this adds a significant overhead. Instead, `writeMarker` writes
-  -- a marker file whose content is the hash of the dependency trace, so that the steps that depend
-  -- on the marker run again when the inputs change.
-  let markerFile := buildDir / "doc-data" / s!"core-{component}.doc"
-  bibPrepassJob.bindM fun _ => do
-    exeJob.mapM fun exeFile => do
-      buildFileUnlessUpToDate' markerFile do
-        proc {
-          cmd := exeFile.toString
-          args := #["genCore", "--build", buildDir.toString, component.toString, "api-docs.db"]
-          env := ← getAugmentedEnv
-        }
-        writeMarker markerFile
-      return markerFile
-
-/--
-Populates the database with documentation data for core Lean. Returns a set of marker files that
-indicate that the database has been updated for the corresponding modules, allowing Lake to track
-changes and dependencies.
--/
-target coreDocs : Array FilePath := do
-  let coreComponents := #[`Init, `Std, `Lake, `Lean]
-  return ← (Job.collectArray <| ← coreComponents.mapM coreTarget).mapM fun deps =>
-    return deps
-
 /--
 Places the module's documentation content into the package's documentation database.
 
@@ -270,11 +240,11 @@ The marker file participates in Lake's dependency tracking, allowing for increme
 module_facet docInfo (mod) : FilePath := do
   let exeJob ← «doc-gen4».fetch
   let bibPrepassJob ← bibPrepass.fetch
-  let coreJob ← coreDocs.fetch
   let modJob ← mod.leanArts.fetch
-  -- Build all documentation for imported modules
+  -- Analyze only the documented package; external imports are linked remotely.
   let imports ← (← mod.imports.fetch).await
-  let depDocJobs := Job.mixArray <| ← imports.mapM fun mod => fetch <| mod.facet `docInfo
+  let ownImports := imports.filter (fun m => m.pkg.baseName == mod.pkg.baseName)
+  let depDocJobs := Job.mixArray <| ← ownImports.mapM fun mod => fetch <| mod.facet `docInfo
   let buildDir := (← getRootPackage).buildDir
   -- Building the documentation info for the module adds or updates the relevant content in the
   -- database. If the dependencies change, then this needs to be re-done. While it would be possible
@@ -283,21 +253,20 @@ module_facet docInfo (mod) : FilePath := do
   -- file whose content is the hash of the dependency trace, so that the steps that depend on the
   -- marker run again when the inputs change.
   let markerFile := buildDir / "doc-data" / s!"{mod.name}.doc"
-  coreJob.bindM fun _ => do
-    depDocJobs.bindM fun _ => do
-      bibPrepassJob.bindM fun _ => do
-        exeJob.bindM fun exeFile => do
-          modJob.mapM fun _ => do
-            buildFileUnlessUpToDate' markerFile do
-              let uriJob ← fetch <| mod.facet `srcUri
-              let srcUri ← uriJob.await
-              proc {
-                cmd := exeFile.toString
-                args := #["single", "--build", buildDir.toString, mod.name.toString, "api-docs.db", srcUri]
-                env := ← getAugmentedEnv
-              }
-              writeMarker markerFile
-            return markerFile
+  depDocJobs.bindM fun _ => do
+    bibPrepassJob.bindM fun _ => do
+      exeJob.bindM fun exeFile => do
+        modJob.mapM fun _ => do
+          buildFileUnlessUpToDate' markerFile do
+            let uriJob ← fetch <| mod.facet `srcUri
+            let srcUri ← uriJob.await
+            proc {
+              cmd := exeFile.toString
+              args := #["single", "--build", buildDir.toString, mod.name.toString, "api-docs.db", srcUri]
+              env := ← getAugmentedEnv
+            }
+            writeMarker markerFile
+          return markerFile
 
 /--
 Populates the database with information for all modules in a library.
@@ -307,20 +276,15 @@ library_facet docInfo (lib) : Array FilePath := do
   pure <| Job.collectArray <| ← mods.mapM (fetch <| ·.facet `docInfo)
 
 /--
-A facet to collect docInfo dependencies for a package (no HTML generation).
-This populates the database with all module data and core docs for all packages
-in the workspace (including dependencies).
+A facet to collect docInfo dependencies for this package only (no HTML generation).
+External dependencies are linked remotely.
 Returns the database file path.
 -/
 package_facet docInfo (pkg) : FilePath := do
-  let ws ← getWorkspace
-  let allLibs := ws.packages.flatMap (·.leanLibs)
-  let libDocJobs := Job.collectArray <| ← allLibs.mapM (fetch <| ·.facet `docInfo)
-  let coreJobs ← coreDocs.fetch
+  let libDocJobs := Job.collectArray <| ← pkg.leanLibs.mapM (fetch <| ·.facet `docInfo)
   let dbPath := pkg.buildDir / "api-docs.db"
-  coreJobs.bindM fun _ => do
-    libDocJobs.mapM fun _ =>
-      return dbPath
+  libDocJobs.mapM fun _ =>
+    return dbPath
 
 library_facet docsHeader (lib) : FilePath := do
   -- Depend on the package docs facet to ensure HTML is generated first
@@ -345,13 +309,12 @@ library_facet docsHeader (lib) : FilePath := do
 
 /--
 Generate HTML documentation for the given root modules.
-Fetches docInfo for all roots, ensures core docs are built, then runs a single `fromDb` process.
+Fetches docInfo for all roots, then runs a single `fromDb` process. External imports are linked remotely.
 Returns an array of all generated file paths.
 -/
 def generateHtmlDocs (markerName : String) (rootMods : Array Module) (description : String) : FetchM (Job (Array FilePath)) := do
   let exeJob ← «doc-gen4».fetch
   let bibPrepassJob ← bibPrepass.fetch
-  let coreJob ← coreDocs.fetch
   let docInfoJobs := Job.collectArray <| ← rootMods.mapM (fetch <| ·.facet `docInfo)
   let buildDir := (← getRootPackage).buildDir
   let basePath := buildDir / "doc"
@@ -382,33 +345,31 @@ def generateHtmlDocs (markerName : String) (rootMods : Array Module) (descriptio
     basePath / "find" / "index.html",
     basePath / "find" / "find.js"
   ]
-  let coreRoots := #[`Init, `Std, `Lake, `Lean]
-  let rootNames := rootMods.map (·.name) ++ coreRoots
+  let rootNames := rootMods.map (·.name)
   let manifestFile := buildDir / "doc-manifest.json"
-  coreJob.bindM fun _ => do
-    docInfoJobs.bindM fun _ => do
-      bibPrepassJob.bindM fun _ => do
-        exeJob.mapM fun exeFile => do
-          buildFileUnlessUpToDate' markerFile do
-            logInfo description
-            proc {
-              cmd := exeFile.toString
-              args := #["fromDb", "--build", buildDir.toString, "--manifest", manifestFile.toString, dbPath.toString] ++ rootNames.map (·.toString)
-              env := ← getAugmentedEnv
-            }
-            writeMarker markerFile
-          let traces ← staticFiles.mapM computeTrace
-          addTrace <| mixTraceArray traces
-          -- We read the manifest to determine which HTML files were generated because we only
-          -- pass root module names to fromDb, which computes the transitive closure internally.
-          -- This avoids passing potentially thousands of module names on the command line.
-          match Lean.Json.parse <| ← IO.FS.readFile manifestFile with
+  docInfoJobs.bindM fun _ => do
+    bibPrepassJob.bindM fun _ => do
+      exeJob.mapM fun exeFile => do
+        buildFileUnlessUpToDate' markerFile do
+          logInfo description
+          proc {
+            cmd := exeFile.toString
+            args := #["fromDb", "--build", buildDir.toString, "--manifest", manifestFile.toString, dbPath.toString] ++ rootNames.map (·.toString)
+            env := ← getAugmentedEnv
+          }
+          writeMarker markerFile
+        let traces ← staticFiles.mapM computeTrace
+        addTrace <| mixTraceArray traces
+        -- We read the manifest to determine which HTML files were generated because we only
+        -- pass root module names to fromDb, which computes the transitive closure internally.
+        -- This avoids passing potentially thousands of module names on the command line.
+        match Lean.Json.parse <| ← IO.FS.readFile manifestFile with
+        | .error _ => return #[dataFile] ++ staticFiles
+        | .ok manifestData =>
+          match Lean.fromJson? manifestData with
           | .error _ => return #[dataFile] ++ staticFiles
-          | .ok manifestData =>
-            match Lean.fromJson? manifestData with
-            | .error _ => return #[dataFile] ++ staticFiles
-            | .ok (manifestDeps : Array System.FilePath) =>
-              return #[dataFile] ++ staticFiles ++ manifestDeps.map (buildDir / ·)
+          | .ok (manifestDeps : Array System.FilePath) =>
+            return #[dataFile] ++ staticFiles ++ manifestDeps.map (buildDir / ·)
 
 /-- Generate HTML for this module and its transitive imports. -/
 module_facet docs (mod) : Array FilePath := do
