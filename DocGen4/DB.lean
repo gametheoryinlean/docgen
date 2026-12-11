@@ -649,9 +649,13 @@ where
     for field in info.fieldInfo do
       let projName := field.name.toString
       db.saveStructureField modName pos fieldSeq projName field.type field.isDirect
-      -- Save projection function name to internal_names so it can be linked
-      -- (projection functions like _private.*.field link to their parent structure)
-      db.saveInternalName field.name modName pos
+      -- Only a directly defined projection belongs to this structure. An
+      -- inherited field's name is the originating parent's projection, possibly
+      -- in an external module that we intentionally did not analyze. Registering
+      -- it here would corrupt declaration ownership and generate a broken local
+      -- anchor. Local parents register their own direct fields independently.
+      if field.isDirect then
+        db.saveInternalName field.name modName pos
       -- Save field args to structure_field_args
       for h : j in 0...field.args.size do
         let arg := field.args[j]

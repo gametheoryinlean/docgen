@@ -235,12 +235,16 @@ are used in documentation generation, notably JS and CSS ones.
 end Static
 
 /--
-Returns the doc-gen4 link to a declaration name.
+Returns the doc-gen4 link to a declaration name. If the declaration's owning
+module was not analyzed (for example an external inherited projection), use the
+external search URL rather than inventing a local anchor or panicking.
 -/
 def declNameToLink (name : Name) : HtmlM String := do
   let res ← getResult
-  let module := res.moduleNames[res.name2ModIdx[name]!.toNat]!
-  return (← moduleNameToLink module) ++ "#" ++ name.toString
+  if let some idx := res.name2ModIdx[name]? then
+    if let some module := res.moduleNames[idx.toNat]? then
+      return (← moduleNameToLink module) ++ "#" ++ name.toString
+  return externalDeclLink name
 
 /--
 Returns the HTML doc-gen4 link to a declaration name.

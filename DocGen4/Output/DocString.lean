@@ -43,6 +43,12 @@ def nameToLink? (s : String) (externalFallback : Bool := false) : HtmlM (Option 
   let res ← getResult
   if s.endsWith ".lean" && s.contains '/' then
     let moduleName := (s.dropEnd 5).toString.replace "/" "." |>.toName
+    let hierarchy ← getHierarchy
+    -- A missing module under a documented root can be an opt-in local module.
+    -- Never invent an external Mathlib page for such a source path.
+    if !hierarchy.contains moduleName &&
+        (hierarchy.getChildren.find Name.cmp moduleName.getRoot).isSome then
+      return none
     return some (← moduleNameToLink moduleName)
   else if let some name := Lean.Syntax.decodeNameLit ("`" ++ s) then
     -- with exactly the same name
